@@ -13,6 +13,33 @@ All models share the structure: observed binary outcome y is Bernoulli with logi
 - **`lr_discrete`** — Same mixture model with explicit discrete latent class indicators, for use with `DiscreteHMCGibbs`.
 - **`lr_discrete_blockdiag`** — Block-diagonal variant of `lr_discrete` that operates on batched per-family Cholesky factors after removing singletons.  Accepts mixed block sizes (pairs, triplets, …) via `L_list`, `y_list`, `sizes` arguments.
 
+## Installation
+
+The PG-Gibbs sampler and the case-control pipeline install as a package (Python ≥ 3.10; tested with numpy 1.26.4 and 2.3.1):
+
+```bash
+pip install "git+https://github.com/pmckeigue/geneticinfo@v0.1.0"      # or a built wheel
+pip install "geneticinfo[diagnostics] @ git+https://github.com/pmckeigue/geneticinfo@v0.1.0"   # + arviz, threadpoolctl
+```
+
+Required: `numpy`, `scipy`, `pandas`, `matplotlib`, `tqdm`, `polyagamma`. `arviz` and `threadpoolctl` are optional (ESS/R-hat fall back to a numpy implementation of the same estimators). `jax`/`numpyro` are needed only for the simulation and DiscreteHMCGibbs comparison scripts, which are not part of the installed package.
+
+## `geninfo_pipeline` — case-control pipeline for trusted research environments
+
+Reusable steps with SDC-safe logging (counts < 10 shown as `<10`, no minima or maxima, no individual-level output except the keep/status files that stay inside the TRE), designed to be called from short job commands:
+
+```bash
+# all cases + ratio x n_cases random controls -> <out>_keep.tsv (#FID IID), <out>_y.tsv (IID y)
+python3 -m geninfo_pipeline select --pheno pheno.tsv --status-col t1d --case 2 --control 1 \
+    --keep ancestry_eur.tsv --psam genotypes.psam --ratio 1 --seed 20261213 --out cc
+# GRM from the keep list (outside Python): plink2 ... --make-rel square bin --out cc
+# blocks of relatives, KING cross-check, posterior of Lambda, plots
+python3 -m geninfo_pipeline run --grm cc --y cc_y.tsv --label primary --thr 0.03 --df 1 \
+    --king cc.kin0 king_released.txt --out geninfo_primary
+```
+
+`run` writes `<out>_summary.txt` (aggregate log), `<out>_mu.npz` (posterior draws of the global parameters) and `<out>_{posterior,trace,pairs}.png`. The KING cross-check accepts plink2 `.kin0` (`IID1 IID2 … KINSHIP`) or KING (`ID1 ID2 … Kinship`) tables. The same steps are available as functions: `select_case_control()`, `run_geninfo()`.
+
 ---
 
 ## `geneticinfo` module — Python API for PG-Gibbs inference
@@ -50,6 +77,24 @@ blocks = build_blocks(L, y, corr_threshold=0.05)
 ```
 
 When `corr_threshold > 0`, `build_blocks` computes `A = L @ L.T` and finds connected components of the thresholded adjacency graph using `scipy.sparse.csgraph.connected_components`.  This requires O(M²) additional memory.
+
+### `build_blocks_from_grm`
+
+Builds the same block structure starting from the genetic relationship matrix itself, e.g. a GRM from `plink2 --make-rel square bin` read with `grm_functions.read_plink2_rel_bin()` (memory-mapped). It never forms the full Cholesky factor. Blocks are the connected components of the graph with edges |A[i,j]| > `corr_threshold`, found by scanning A in row chunks with a sparse adjacency matrix. Only each block's diagonal sub-matrix is factorised, with jitter or eigenvalue clipping if it is not positive definite.
+
+```python
+from grm_functions import read_plink2_rel_bin
+A, iids = read_plink2_rel_bin("t1d_cc")          # t1d_cc.rel.bin + t1d_cc.rel.id
+blocks = build_blocks_from_grm(A, y, corr_threshold=0.03)   # y in iids order
+result = sample_posterior(None, None, blocks=blocks)
+```
+
+By default the GRM is rescaled to unit diagonal, since the plink2 diagonal is 1 + F. Beyond the keys returned by `build_blocks`, the dict also holds:
+- `perm`: the original row order of `gb`;
+- `labels`: the block number of each original row;
+- `chol_methods`: counts of blocks factorised plainly, with jitter, or with clipping.
+
+The sampler modules no longer need JAX/NumPyro at import time. `geneticinfo_functions` is imported only by the simulation code, so `sample_posterior` needs only `numpy`, `scipy`, `polyagamma`, `arviz`, `threadpoolctl`, `tqdm` and `matplotlib`.
 
 ### `sample_posterior`
 
@@ -347,12 +392,16 @@ See `run_hmc_comparison.py` for the full script including data preparation and p
 
 | File | Description |
 |---|---|
-| `geneticinfo.py` | Public API: `build_blocks`, `sample_posterior`, `summarize_and_plot`, `plot_trace`, `plot_pairs` |
+| `geneticinfo.py` | Public API: `build_blocks`, `build_blocks_from_grm`, `sample_posterior`, `summarize_and_plot`, `plot_trace`, `plot_pairs` |
 | `geneticinfo_functions.py` | NumPyro model definitions (`lr_discrete_blockdiag`), simulation (`simulate_casecontrol_related`) |
 | `pg_gibbs_clean.py` | `LRDiscreteBlockdiagPGGibbs` sampler; `LRBlockdiagPGConfig`; `MuCollapsedCache`; `build_mu_collapsed_cache`; `logpost_theta_mu_collapsed` |
 | `pg_gibbs_vectorized.py` | `GroupedBlocks` (block-by-size storage and mat-vec) |
 | `polyagamma_gibbs.py` | Lower-level utilities: `slice_sample_1d`, `infer_blocks_from_L`, `BlockStructure` |
 | `run_comparison.py` | Compare PG-Gibbs with and without ASIS on simulated data; save plots |
+| `grm_functions.py` | GRM helpers, incl. `read_plink2_rel_bin` |
+| `geninfo_pipeline.py` | Case-control pipeline with SDC-safe logging: `select_case_control`, `run_geninfo`; CLI `python3 -m geninfo_pipeline` |
+| `pyproject.toml` | Package definition (installs the six sampler/pipeline modules) |
+| `test_build_blocks_from_grm.py` | Checks `build_blocks_from_grm` against `build_blocks`, and the plink2 reader |
 | `run_hmc_comparison.py` | Head-to-head comparison of PG-Gibbs and DiscreteHMCGibbs with identical half-Cauchy(scale=1) prior |
 
 ## References

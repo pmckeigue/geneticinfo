@@ -671,7 +671,7 @@ def run_one_chain_fast(
     for it in range(total):
         for _ in range(cfg.inner_latent_cycles):
             eta   = beta0 + sparse_matvec(gb, z)
-            omega = random_polyagamma(1.0, np.abs(eta))
+            omega = random_polyagamma(1.0, np.abs(eta), random_state=rng)
 
             mu_pos = float(np.exp(theta))
             Lc_by_size, b_like_by_size = build_Lc_and_blike(
@@ -780,7 +780,7 @@ def run_one_chain_preloaded(
 
         for _ in range(cfg.inner_latent_cycles):
             eta   = beta0 + sparse_matvec(gb, z)
-            omega = random_polyagamma(1.0, np.abs(eta))
+            omega = random_polyagamma(1.0, np.abs(eta), random_state=rng)
 
             mu_pos = float(np.exp(theta))
             Lc_by_size, b_like_by_size = build_Lc_and_blike(

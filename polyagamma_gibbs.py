@@ -26,17 +26,14 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 import argparse
 import pickle
 import matplotlib.pyplot as plt
-import arviz as az
 from dataclasses import dataclass
 from typing import List, Tuple, Dict, Optional
 
 import numpy as np
 #from tqdm.auto import tqdm
 from tqdm import tqdm
-from geneticinfo_functions import (
-    simulate_casecontrol_related, print_casecontrol_summary,
-    lr_discrete_blockdiag, reduce_to_relatives, create_data
-)
+# geneticinfo_functions (JAX/NumPyro) is imported lazily inside run_one_chain(),
+# the only place that needs it, so the PG-Gibbs sampler runs without JAX.
 
 try:
     from scipy.linalg import cholesky as sp_cholesky
@@ -648,6 +645,7 @@ def run_one_chain(
     """
     Creates data (deterministically via dataseed), runs one MCMC chain.
     """
+    from geneticinfo_functions import create_data, simulate_casecontrol_related
     # Simulate exactly as your original driver: 3rd arg is exp(target)
     if cfg.data_flag:
         M, L, y, dat, logs = create_data(dataseed, K, np.exp(target))
@@ -737,7 +735,7 @@ def run_one_chain(
 
         for _ in range(int(cfg.inner_latent_cycles)):
             eta = beta0 + blocks.L_times_vec(z)
-            last_omega = random_polyagamma(1.0, np.abs(eta))
+            last_omega = random_polyagamma(1.0, np.abs(eta), random_state=rng)
 
 
 
@@ -942,6 +940,7 @@ def run_chains(
             result_info["mu"] = np.concatenate([result_info["mu"], mu.reshape(1, -1)])
         else:
             result_info["mu"] = mu.reshape(1, -1)
+    import arviz as az   # optional; only this demo plot uses it
     data = az.convert_to_inference_data(result_info)
     az.style.use(["arviz-white", "arviz-brownish"])
     fig, ax = plt.subplots(1, 2, squeeze=False)

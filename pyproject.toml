@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "geneticinfo"
+version = "0.1.0"
+description = "Genetic information for discrimination (Lambda) from a case-control GRM: PG-Gibbs sampler and TRE pipeline"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Paul McKeigue" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "tqdm>=4.60",
+    "polyagamma>=2.0",
+]
+
+[project.optional-dependencies]
+diagnostics = ["arviz>=0.17", "threadpoolctl>=3.1"]
+
+[project.scripts]
+geninfo_pipeline = "geninfo_pipeline:main"
+
+[tool.setuptools]
+py-modules = [
+    "geneticinfo",
+    "geninfo_pipeline",
+    "grm_functions",
+    "pg_gibbs_clean",
+    "pg_gibbs_vectorized",
+    "polyagamma_gibbs",
+]

@@ -1,3 +1,5 @@
+import numpy as np
+
 def cov_to_corr_inplace(cov_matrix):
     """
     Convert a covariance matrix to a correlation matrix in place.
@@ -111,3 +113,37 @@ def block_diagonal_split(A, labels, V, D):
         current_pos += group_size
     
     return submatrices, sub_labels
+
+
+def read_plink2_rel_bin(prefix, mmap=True):
+    """
+    Read a square GRM written by ``plink2 --make-rel square bin``.
+
+    Files: <prefix>.rel.bin (float64, row-major M x M) and <prefix>.rel.id
+    (header line starting with '#', then one FID/IID or IID row per sample).
+
+    Returns
+    -------
+    (A, iids) : A is an (M, M) float64 array (a read-only memmap if mmap=True),
+    iids is a list of IID strings in row order.
+    """
+    import os
+    with open(prefix + ".rel.id") as f:
+        lines = [ln.rstrip("\n").split("\t") for ln in f if ln.strip()]
+    if lines and lines[0][0].startswith("#"):
+        header = [h.lstrip("#") for h in lines[0]]
+        lines = lines[1:]
+        iid_col = header.index("IID") if "IID" in header else len(header) - 1
+    else:
+        iid_col = len(lines[0]) - 1
+    iids = [ln[iid_col] for ln in lines]
+    M = len(iids)
+    nbytes = os.path.getsize(prefix + ".rel.bin")
+    if nbytes != 8 * M * M:
+        raise ValueError(f"{prefix}.rel.bin has {nbytes} bytes; expected 8*M^2 = {8*M*M} "
+                         f"for M={M} (was --make-rel run with 'square bin'?)")
+    if mmap:
+        A = np.memmap(prefix + ".rel.bin", dtype=np.float64, mode="r", shape=(M, M))
+    else:
+        A = np.fromfile(prefix + ".rel.bin", dtype=np.float64).reshape(M, M)
+    return A, iids

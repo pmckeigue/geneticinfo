@@ -54,12 +54,69 @@ import os
 import queue as _queue_module
 import sys
 import numpy as np
-import arviz as az
 import matplotlib.pyplot as plt
 from collections import defaultdict
 from scipy.stats import gaussian_kde, ks_2samp
 from scipy.sparse.csgraph import connected_components as _scipy_connected_components
-from threadpoolctl import threadpool_limits
+try:
+    from threadpoolctl import threadpool_limits
+except ImportError:          # optional: only the last-resort BLAS fallback uses it
+    threadpool_limits = None
+
+# np.trapezoid is numpy >= 2.0; np.trapz is its name in numpy 1.x
+_trapezoid = getattr(np, "trapezoid", None) or np.trapz
+
+
+def _ess_rhat(chains):
+    """
+    Bulk ESS and rank-normalised split R-hat (Vehtari et al. 2021) for an
+    (n_chains, n_draws) array.  Uses arviz when installed; otherwise a
+    numpy/scipy implementation of the same estimators.
+    """
+    chains = np.asarray(chains, dtype=float)
+    try:
+        import arviz as az
+    except ImportError:
+        az = None
+    if az is not None:
+        summ = az.summary(az.convert_to_inference_data({"mu": chains}), var_names=["mu"])
+        return float(summ["ess_bulk"].iloc[0]), float(summ["r_hat"].iloc[0])
+    from scipy.stats import norm, rankdata
+    n = chains.shape[1]
+    half = n // 2
+    split = np.vstack([chains[:, :half], chains[:, n - half:]])      # (2m, half)
+    def _znorm(x):                                                   # rank-normalise
+        r = rankdata(x, method="average").reshape(x.shape)
+        return norm.ppf((r - 0.375) / (x.size + 0.25))
+
+    def _rhat(x):
+        nn = x.shape[1]
+        w = x.var(axis=1, ddof=1).mean()
+        b = nn * x.mean(axis=1).var(ddof=1)
+        return float(np.sqrt(((nn - 1) / nn * w + b / nn) / w))
+
+    z = _znorm(split)
+    M, N = z.shape
+    cm = z.mean(axis=1)
+    B = N * cm.var(ddof=1)
+    # R-hat = max(bulk, folded-tail), as in arviz
+    rhat = max(_rhat(z), _rhat(_znorm(np.abs(split - np.median(split)))))
+    # autocovariance per chain via FFT (biased, as in arviz/Stan)
+    zc = z - cm[:, None]
+    nfft = 1 << int(np.ceil(np.log2(2 * N)))
+    f = np.fft.rfft(zc, n=nfft, axis=1)
+    acov = np.fft.irfft(f * np.conj(f), n=nfft, axis=1)[:, :N] / N
+    chain_var = acov[:, 0] * N / (N - 1.0)
+    mean_var = chain_var.mean()
+    vp = mean_var * (N - 1.0) / N + B / N
+    rho = 1.0 - (mean_var - acov.mean(axis=0)) / vp
+    rho[0] = 1.0
+    # Geyer initial positive sequence, made monotone
+    P = rho[0:N - 1:2] + rho[1:N:2]
+    k = int(np.argmax(P <= 0)) if np.any(P <= 0) else len(P)
+    P = np.minimum.accumulate(P[:k])
+    tau = max(-1.0 + 2.0 * P.sum(), 1.0 / np.log10(M * N))
+    return float(M * N / tau), rhat
 
 
 def _set_blas_threads(n: int) -> None:
@@ -137,7 +194,8 @@ def _set_blas_threads(n: int) -> None:
     _old = sys.unraisablehook
     sys.unraisablehook = lambda _args: None
     try:
-        threadpool_limits(limits=n, user_api="blas")
+        if threadpool_limits is not None:
+            threadpool_limits(limits=n, user_api="blas")
     finally:
         sys.unraisablehook = _old
 
@@ -541,6 +599,169 @@ def build_blocks(
     return {"gb": gb, "y_perm": y_perm, "block_info": block_info}
 
 
+def _components_from_grm_sparse(
+    A: np.ndarray,
+    corr_threshold: float,
+    chunk: int = 2048,
+) -> tuple[np.ndarray, list[slice]]:
+    """
+    Connected components of the graph with edges |A[i,j]| > corr_threshold
+    (i != j), scanning A in row chunks so that no dense M x M boolean matrix is
+    formed.  Returns (perm, slices) in the same form as
+    _blocks_from_corr_threshold: blocks ordered by their smallest index.
+    """
+    from scipy.sparse import coo_matrix
+
+    n = A.shape[0]
+    rows, cols = [], []
+    for start in range(0, n, chunk):
+        stop = min(n, start + chunk)
+        sub = np.abs(np.asarray(A[start:stop, :], dtype=np.float64)) > corr_threshold
+        r, c = np.nonzero(sub)
+        r = r + start
+        keep = c > r                      # upper triangle, excludes diagonal
+        rows.append(r[keep]); cols.append(c[keep])
+    rows = np.concatenate(rows) if rows else np.empty(0, dtype=np.int64)
+    cols = np.concatenate(cols) if cols else np.empty(0, dtype=np.int64)
+    adj = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(n, n)).tocsr()
+    _, labels = _scipy_connected_components(adj, directed=False)
+
+    components: dict[int, list[int]] = defaultdict(list)
+    for idx, lbl in enumerate(labels):
+        components[lbl].append(idx)
+    blocks = sorted(components.values(), key=lambda b: min(b))
+    perm = np.array([idx for block in blocks for idx in block], dtype=np.int64)
+    slices, offset = [], 0
+    for block in blocks:
+        slices.append(slice(offset, offset + len(block)))
+        offset += len(block)
+    return perm, slices
+
+
+def _chol_psd(S: np.ndarray, jitter: float = 1e-6, max_tries: int = 6) -> tuple[np.ndarray, str]:
+    """
+    Cholesky factor of a (nearly) positive-definite correlation block.
+    Tries plain Cholesky, then increasing diagonal jitter, then eigenvalue
+    clipping.  Returns (L, method) where method is "chol", "jitter" or "clip".
+    """
+    try:
+        return np.linalg.cholesky(S), "chol"
+    except np.linalg.LinAlgError:
+        pass
+    eps = jitter
+    for _ in range(max_tries):
+        try:
+            return np.linalg.cholesky(S + eps * np.eye(S.shape[0])), "jitter"
+        except np.linalg.LinAlgError:
+            eps *= 10.0
+    w, V = np.linalg.eigh(S)
+    w = np.clip(w, 1e-6, None)
+    S2 = (V * w) @ V.T
+    d = np.sqrt(np.diag(S2))
+    S2 = S2 / d[:, None] / d[None, :]
+    return np.linalg.cholesky(S2), "clip"
+
+
+def build_blocks_from_grm(
+    A: np.ndarray,
+    y: np.ndarray,
+    *,
+    corr_threshold: float = 0.03,
+    max_block_size: int | None = None,
+    to_correlation: bool = True,
+    verbose: bool = True,
+) -> dict:
+    """
+    Build the block structure directly from a genetic relationship matrix.
+
+    Equivalent to ``build_blocks(cholesky(A), y, corr_threshold=...)`` but
+    never factorises or reconstructs the full M x M matrix: blocks are the
+    connected components of the graph with edges |A[i,j]| > corr_threshold,
+    and only the diagonal sub-matrix of each block is Cholesky-factorised.
+    Suitable for GRMs from plink2 --make-rel (see
+    grm_functions.read_plink2_rel_bin), which may be memory-mapped.
+
+    Parameters
+    ----------
+    A : (M, M) array (may be a read-only memmap)
+        Genetic relationship matrix.  If ``to_correlation`` is True (default)
+        each block is rescaled to unit diagonal (the GRM diagonal is 1 + F),
+        and the threshold is applied to the rescaled off-diagonal entries.
+    y : (M,) binary outcomes, in the same order as the rows of A.
+    corr_threshold : float
+        Pairs with |A[i,j]| <= corr_threshold are treated as unrelated.
+    max_block_size : int, optional
+        If given, raise ValueError when any block exceeds this size (a sign
+        that residual population structure links many individuals; increase
+        corr_threshold).
+    to_correlation : bool
+        Rescale A to a correlation matrix before thresholding.
+    verbose : bool
+        Print the block-size summary.
+
+    Returns
+    -------
+    dict with keys "gb", "y_perm", "block_info" (as build_blocks) plus
+    "perm" : indices into the rows of A giving the order of gb / y_perm,
+    "labels" : (M,) block number of each row of A (original order), and
+    "chol_methods" : counts of blocks factorised by "chol", "jitter", "clip".
+    """
+    y = np.asarray(y, dtype=np.float64)
+    M = A.shape[0]
+    if A.shape != (M, M) or y.shape != (M,):
+        raise ValueError(f"A must be (M, M) and y (M,); got {A.shape} and {y.shape}")
+
+    if to_correlation:
+        sd = np.sqrt(np.asarray(np.diagonal(A), dtype=np.float64))
+        if np.any(sd <= 0):
+            raise ValueError("GRM has non-positive diagonal entries")
+
+        class _Scaled:
+            shape = A.shape
+            def __getitem__(self, key):
+                r = np.arange(M)[key[0]]
+                return np.asarray(A[key], dtype=np.float64) / sd[r][:, None] / sd[None, :]
+        A_view = _Scaled()
+    else:
+        sd = np.ones(M)
+        A_view = A
+
+    perm, slices = _components_from_grm_sparse(A_view, corr_threshold)
+    sizes = np.array([sl.stop - sl.start for sl in slices], dtype=int)
+    if max_block_size is not None and sizes.max() > max_block_size:
+        raise ValueError(f"largest block has {sizes.max()} individuals (> max_block_size="
+                         f"{max_block_size}); increase corr_threshold")
+
+    L_blocks, methods = [], {"chol": 0, "jitter": 0, "clip": 0}
+    for sl in slices:
+        idx = perm[sl]
+        if len(idx) == 1:
+            L_blocks.append(np.ones((1, 1)))
+            methods["chol"] += 1
+            continue
+        S = np.asarray(A[np.ix_(idx, idx)], dtype=np.float64) / sd[idx][:, None] / sd[idx][None, :]
+        S = 0.5 * (S + S.T)
+        Lb, how = _chol_psd(S)
+        L_blocks.append(Lb)
+        methods[how] += 1
+
+    gb = _gb_from_block_list(L_blocks, sizes)
+    labels = np.empty(M, dtype=np.int64)
+    for b, sl in enumerate(slices):
+        labels[perm[sl]] = b
+    sizes_summary = {int(s): int(n) for s, n in zip(*np.unique(sizes, return_counts=True))}
+    block_info = {
+        "M": int(M),
+        "n_blocks": int(len(sizes)),
+        "sizes_summary": sizes_summary,
+        "corr_threshold": corr_threshold,
+    }
+    if verbose:
+        _print_block_info(block_info)
+    return {"gb": gb, "y_perm": y[perm], "block_info": block_info,
+            "perm": perm, "labels": labels, "chol_methods": methods}
+
+
 def sample_posterior(
     L: np.ndarray,
     y: np.ndarray,
@@ -782,10 +1003,7 @@ def summarize_and_plot(
     n_chains, n_samples = mu_chains.shape
 
     # ── ESS / R-hat ─────────────────────────────────────────────────────────
-    idata = az.convert_to_inference_data({"mu": mu_chains})
-    summ = az.summary(idata, var_names=["mu"])
-    ess = float(summ["ess_bulk"].iloc[0])
-    rhat = float(summ["r_hat"].iloc[0])
+    ess, rhat = _ess_rhat(mu_chains)
 
     mean_mu = float(np.mean(mu_all))
     median_mu = float(np.median(mu_all))
@@ -796,7 +1014,7 @@ def summarize_and_plot(
     mu_grid = np.linspace(1e-4, mu_max, 600)
 
     prior_d = _half_student_t_pdf(mu_grid, scale, df)
-    prior_d /= np.trapezoid(prior_d, mu_grid)   # normalise for display
+    prior_d /= _trapezoid(prior_d, mu_grid)   # normalise for display
     post_d = gaussian_kde(mu_all)(mu_grid)
 
     # Likelihood ≈ posterior / prior (importance-weighted KDE).
@@ -925,22 +1143,24 @@ def plot_trace(
     outfile : path to save PNG; if None, display interactively
     title   : extra title text appended to the ESS/R-hat annotation
     """
-    import arviz as az
-
     chain_dicts = result["chain_dicts"]
     cfg         = result["cfg"]
     n_wu = cfg.n_warmup
     n_sa = cfg.n_samples
 
-    mu_wu = np.vstack([d["mu_warmup"] for d in chain_dicts])   # (n_chains, n_wu)
-    ll_wu = np.vstack([d["ll_warmup"] for d in chain_dicts])   # (n_chains, n_wu)
+    # Warmup traces are recorded only by the progress-bar worker; without
+    # them, plot the sampling period alone.
+    if all("mu_warmup" in d and "ll_warmup" in d for d in chain_dicts):
+        mu_wu = np.vstack([d["mu_warmup"] for d in chain_dicts])   # (n_chains, n_wu)
+        ll_wu = np.vstack([d["ll_warmup"] for d in chain_dicts])   # (n_chains, n_wu)
+    else:
+        n_wu = 0
+        mu_wu = np.empty((len(chain_dicts), 0))
+        ll_wu = np.empty((len(chain_dicts), 0))
     mu_sa = np.vstack([d["mu"]        for d in chain_dicts])   # (n_chains, n_sa)
     ll_sa = np.vstack([d["ll"]        for d in chain_dicts])   # (n_chains, n_sa)
 
-    az_data = az.convert_to_inference_data({"mu": mu_sa})
-    summ    = az.summary(az_data, var_names=["mu"])
-    ess  = float(summ["ess_bulk"].iloc[0])
-    rhat = float(summ["r_hat"].iloc[0])
+    ess, rhat = _ess_rhat(mu_sa)
 
     iters_wu = np.arange(n_wu)
     iters_sa = np.arange(n_wu, n_wu + n_sa)

@@ -493,12 +493,12 @@ class PGGibbsBlockSampler:
 
         # omega initial
         eta = self.beta0 + self.Lblk.matvec(self.z)
-        self.omega = random_polyagamma(1.0, np.abs(eta))
+        self.omega = random_polyagamma(1.0, np.abs(eta), random_state=self.rng)
 
     def step(self) -> None:
         # 1) Sample omega | beta0, z
         eta = self.beta0 + self.Lblk.matvec(self.z)
-        self.omega = random_polyagamma(1.0, np.abs(eta))
+        self.omega = random_polyagamma(1.0, np.abs(eta), random_state=self.rng)
 
         # 2) Sample beta0, z | omega, r, mu
         self.beta0, self.z = sample_beta0_z_given_omega(
@@ -1037,7 +1037,7 @@ class LRDiscreteBlockdiagPGGibbs:
 
     def resample_omega(self) -> None:
         eta = self.current_eta()
-        self.omega = random_polyagamma(1.0, np.abs(eta)).astype(np.float64)
+        self.omega = random_polyagamma(1.0, np.abs(eta), random_state=self.rng).astype(np.float64)
 
     def logpost_phi_given_rest(self, phi: float) -> float:
         # phi = logit(p)
