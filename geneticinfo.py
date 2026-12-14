@@ -1284,6 +1284,118 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
     return out
 
 
+# ─── saving and reloading blocks and posterior samples ──────────────────────
+
+def _block_list(gb, y_perm):
+    """(L_blocks, sizes, y) in a contiguous block order, from a GroupedBlocks."""
+    entries = []
+    for s in gb.sizes:
+        idx = np.asarray(gb.idx_by_size[s]).reshape(-1, s)
+        for k in range(idx.shape[0]):
+            entries.append((int(idx[k, 0]), s, gb.L_by_size[s][k], idx[k]))
+    entries.sort(key=lambda e: e[0])
+    L_blocks = [e[2] for e in entries]
+    sizes = np.array([e[1] for e in entries], dtype=np.int64)
+    y = np.concatenate([np.asarray(y_perm)[e[3]] for e in entries]) if entries else np.zeros(0)
+    return L_blocks, sizes, y
+
+
+def save_blocks(blocks: dict, path: str) -> None:
+    """
+    Save the output of build_blocks()/build_blocks_from_grm() to an .npz file:
+    the per-block Cholesky factors and outcomes in block order, plus
+    block_info and chol_methods.  Individual identifiers and the permutation
+    are not saved.  The file is individual-level data (outcomes and
+    within-block relationship factors): keep it inside the secure environment.
+    """
+    import json
+    L_blocks, sizes, y = _block_list(blocks["gb"], blocks["y_perm"])
+    flat = np.concatenate([L.ravel() for L in L_blocks]) if L_blocks else np.zeros(0)
+    bi = dict(blocks["block_info"])
+    bi["sizes_summary"] = {str(k): int(v) for k, v in bi["sizes_summary"].items()}
+    meta = {"block_info": bi,
+            "chol_methods": {k: int(v) for k, v in blocks.get("chol_methods", {}).items()}}
+    np.savez_compressed(path, block_sizes=sizes, block_L_flat=flat,
+                        y=y.astype(np.float64), meta=np.array(json.dumps(meta, default=float)))
+
+
+def load_blocks(path: str) -> dict:
+    """Reload blocks saved by save_blocks(); returns a dict accepted by sample_posterior(blocks=...)."""
+    import json
+    d = np.load(path, allow_pickle=False)
+    sizes = d["block_sizes"].astype(int)
+    flat = d["block_L_flat"]
+    L_blocks, off = [], 0
+    for s in sizes:
+        L_blocks.append(flat[off:off + s * s].reshape(s, s))
+        off += s * s
+    meta = json.loads(str(d["meta"]))
+    bi = meta["block_info"]
+    bi["sizes_summary"] = {int(k): int(v) for k, v in bi["sizes_summary"].items()}
+    return {"gb": _gb_from_block_list(L_blocks, sizes), "y_perm": d["y"],
+            "block_info": bi, "chol_methods": meta.get("chol_methods", {})}
+
+
+_CHAIN_ARRAYS = ("mu", "beta0", "p", "ll", "mu_warmup", "ll_warmup")
+
+
+def save_samples(result: dict, path: str, settings: dict | None = None,
+                 block_info: dict | None = None) -> None:
+    """
+    Save the global-parameter draws from sample_posterior() (mu, beta0, p,
+    log-likelihood per chain, warmup traces if recorded) with the sampler
+    configuration, to an .npz file that load_samples() turns back into a
+    result dict for summarize_and_plot/plot_trace/plot_pairs.
+
+    settings   : sampler settings to record (e.g. the sample_posterior kwargs)
+    block_info : block summary to record in place of result["block_info"]
+                 (pass an SDC-thresholded version if the file is to be exported)
+    """
+    import dataclasses, json
+    cds = result["chain_dicts"]
+    arrays = {k: np.stack([np.asarray(c[k]) for c in cds])
+              for k in _CHAIN_ARRAYS if all(k in c for c in cds)}
+    scalars = [{k: (float(v) if isinstance(v, (int, float, np.floating, np.integer)) else v)
+                for k, v in c.items() if k not in _CHAIN_ARRAYS and np.ndim(v) == 0}
+               for c in cds]
+    bi = block_info if block_info is not None else dict(result.get("block_info", {}))
+    if "sizes_summary" in bi:
+        bi = dict(bi, sizes_summary={str(k): v for k, v in bi["sizes_summary"].items()})
+    meta = {
+        "cfg": dataclasses.asdict(result["cfg"]),
+        "settings": settings or {},
+        "block_info": bi,
+        "chain_scalars": scalars,
+        **{k: result[k] for k in ("mu_prior_scale", "mu_prior_df", "slice_w", "jags_adapt",
+                                  "use_asis", "use_alpha_reparam", "use_phi_correction",
+                                  "use_collapsed_phi", "use_cauchy_aux") if k in result},
+    }
+    np.savez_compressed(path, meta=np.array(json.dumps(meta, default=str)), **arrays)
+
+
+def load_samples(path: str) -> dict:
+    """Reload draws saved by save_samples() as a result dict (see sample_posterior)."""
+    import json
+    d = np.load(path, allow_pickle=False)
+    meta = json.loads(str(d["meta"]))
+    n_chains = d["mu"].shape[0]
+    chain_dicts = []
+    for c in range(n_chains):
+        cd = {k: d[k][c] for k in _CHAIN_ARRAYS if k in d.files}
+        if c < len(meta.get("chain_scalars", [])):
+            cd.update(meta["chain_scalars"][c])
+        chain_dicts.append(cd)
+    bi = meta.get("block_info", {})
+    if "sizes_summary" in bi:
+        bi["sizes_summary"] = {int(k): v for k, v in bi["sizes_summary"].items()}
+    mu_chains = d["mu"]
+    result = {k: v for k, v in meta.items() if k not in ("cfg", "chain_scalars", "block_info")}
+    result.update({"mu_chains": mu_chains, "mu_all": mu_chains.ravel(),
+                   "chain_dicts": chain_dicts, "block_info": bi,
+                   "cfg": ChainConfig(**meta["cfg"])})
+    return result
+
+
 def _reconstruct_L_perm(gb) -> np.ndarray:
     """Reconstruct the full block-diagonal L in permuted order from a GroupedBlocks."""
     M = gb.M

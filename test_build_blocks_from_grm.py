@@ -1,6 +1,7 @@
 """
 Check that build_blocks_from_grm(A, y) reproduces build_blocks(L, y) on
 simulated data (A = L L^T), including the posterior for a fixed seed, and
+that save/load of blocks and samples round-trips, and
 that read_plink2_rel_bin round-trips a plink2-format square binary GRM.
 
 Run: /home/pmckeigue/venv/bin/python3 test_build_blocks_from_grm.py
@@ -9,7 +10,8 @@ import os
 import tempfile
 import numpy as np
 
-from geneticinfo import build_blocks, build_blocks_from_grm, sample_posterior
+from geneticinfo import (build_blocks, build_blocks_from_grm, sample_posterior,
+                         save_blocks, load_blocks, save_samples, load_samples)
 from geneticinfo_functions import simulate_casecontrol_related
 from grm_functions import read_plink2_rel_bin
 
@@ -58,6 +60,28 @@ def main():
     s1 = np.std(r1["mu_all"])
     print(f"posterior median mu: from L {m1:.3f}, from GRM {m2:.3f} (sd {s1:.3f})")
     assert abs(m1 - m2) < 0.5 * s1 + 0.1
+
+    # save_blocks / load_blocks: same blocks; identical draws for the GRM path
+    with tempfile.TemporaryDirectory() as d:
+        for name, b in (("L", build_blocks(L, y, corr_threshold=0.05)), ("GRM", b2)):
+            f = os.path.join(d, f"{name}_blocks.npz")
+            save_blocks(b, f)
+            bl = load_blocks(f)
+            assert block_signature(bl) == block_signature(b), name
+            for s in b["gb"].sizes:
+                ya = np.sort(b["y_perm"][b["gb"].idx_by_size[s]].reshape(-1, s).sum(1))
+                yb = np.sort(bl["y_perm"][bl["gb"].idx_by_size[s]].reshape(-1, s).sum(1))
+                assert np.array_equal(ya, yb), (name, s)
+        r3 = sample_posterior(None, None, blocks=load_blocks(f), **kw)
+        assert np.array_equal(r3["mu_chains"], r2["mu_chains"])
+        # save_samples / load_samples
+        f = os.path.join(d, "samples.npz")
+        save_samples(r2, f, settings=kw)
+        r4 = load_samples(f)
+        assert np.array_equal(r4["mu_chains"], r2["mu_chains"])
+        assert np.array_equal(r4["chain_dicts"][1]["ll"], r2["chain_dicts"][1]["ll"])
+        assert r4["cfg"] == r2["cfg"] and r4["mu_prior_df"] == r2["mu_prior_df"]
+    print("save/load blocks and samples: OK")
 
     # plink2 square bin round trip
     with tempfile.TemporaryDirectory() as d:

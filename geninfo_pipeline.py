@@ -3,22 +3,25 @@ geninfo_pipeline: reusable steps for estimating the genetic information for
 discrimination (Lambda) from a case-control sample inside a trusted research
 environment (TRE).
 
-Everything printed or written by these functions is aggregate and
-SDC-safe: counts below 10 are shown as "<10", no minima or maxima of
-individual-level variables are reported, and no individual-level rows are
-written except the case-control keep/status files produced by
-select_case_control (which stay inside the TRE).
+Everything printed by these functions is aggregate and SDC-safe: counts
+below 10 are shown as "<10" and no minima or maxima of individual-level
+variables are reported.  Files: the keep/status files (select) and the
+blocks file (blocks) are individual-level and stay inside the TRE; the
+samples file (sample) and the summary/plots (summarize) are aggregate.
 
-Command-line use (designed to be embedded in a short job command):
+Command-line use (designed to be embedded in short job commands):
 
   python3 -m geninfo_pipeline select --pheno t1d_pheno.tsv --status-col t1d \
       --case 2 --control 1 --keep ancestry_eur_fid.tsv --psam chr22.psam \
       --ratio 1 --seed 20261213 --out t1d_cc
+  python3 -m geninfo_pipeline blocks --grm t1d_cc --y t1d_cc_y.tsv --thr 0.03 \
+      --king t1d_cc.kin0 ofh_kinship.txt --out t1d_cc_thr03
+  python3 -m geninfo_pipeline sample --blocks t1d_cc_thr03_blocks.npz \
+      --out t1d_primary --n-chains 8 --n-warmup 2000 --n-samples 10000 \
+      --mu-prior-df 1 --seed 20261213          # every sample_posterior setting is an option
+  python3 -m geninfo_pipeline summarize --samples t1d_primary_samples.npz --out t1d_primary
 
-  python3 -m geninfo_pipeline run --grm t1d_cc --y t1d_cc_y.tsv --label primary \
-      --thr 0.03 --df 1 --king t1d_cc.kin0 ofh_kinship.txt --out geninfo_t1d_primary
-
-Python use: select_case_control(...), run_geninfo(...).
+Python use: select_case_control, make_blocks, run_sampler, summarize_samples.
 """
 from __future__ import annotations
 
@@ -33,7 +36,8 @@ import numpy as np
 import pandas as pd
 
 __all__ = ["cnt", "SDCLog", "select_case_control", "load_grm_status",
-           "summarize_blocks", "king_crosscheck", "run_geninfo", "main"]
+           "summarize_blocks", "sdc_block_info", "king_crosscheck", "make_blocks",
+           "run_sampler", "summarize_samples", "main"]
 
 
 # ── SDC helpers ──────────────────────────────────────────────────────────────
@@ -208,44 +212,114 @@ def king_crosscheck(path: str, A, iids, labels, *, min_kinship: float = 0.0442,
     return {"n_pairs": len(i), "same_block": same, "corr": r, "mean_diff": d}
 
 
-def run_geninfo(grm_prefix: str, y_file: str, label: str, *,
-                corr_threshold: float = 0.03, mu_prior_df: float = 1.0,
-                n_chains: int = 8, n_warmup: int = 2000, n_samples: int = 10000,
-                seed: int = 20261213, king: tuple = (), out: str | None = None,
-                title: str | None = None) -> dict:
-    """
-    Full step: read GRM and status, build blocks of relatives, KING
-    cross-check, PG-Gibbs posterior of mu = Lambda, plots.
+def sdc_block_info(block_info: dict) -> dict:
+    """Copy of block_info with counts thresholded (for logs and exported files)."""
+    return {"M": cnt(block_info["M"]), "n_blocks": cnt(block_info["n_blocks"]),
+            "corr_threshold": block_info.get("corr_threshold"),
+            "sizes_summary": {int(s): cnt(n) for s, n in block_info["sizes_summary"].items()}}
 
-    Writes <out>_summary.txt (aggregate log), <out>_mu.npz (posterior draws of
-    the global parameters only) and <out>_{posterior,trace,pairs}.png.
+
+def make_blocks(grm_prefix: str, y_file: str, *, corr_threshold: float = 0.03,
+                max_block_size: int | None = None, king: tuple = (),
+                out: str = "blocks") -> dict:
     """
-    import matplotlib
-    matplotlib.use("Agg")
-    from geneticinfo import (build_blocks_from_grm, sample_posterior,
-                             summarize_and_plot, plot_trace, plot_pairs)
-    out = out or f"geninfo_{label}"
+    Build blocks of relatives from a plink2 GRM and save them.
+
+    Writes <out>_blocks.npz (individual-level: keep inside the TRE) and
+    <out>_blocks_summary.txt (aggregate: block sizes, pair counts by status,
+    KING cross-check).
+    """
+    from geneticinfo import build_blocks_from_grm, save_blocks
     log = SDCLog()
-    log(f"run {label}: corr_threshold={corr_threshold}, mu_prior_df={mu_prior_df}, "
-        f"chains={n_chains}, warmup={n_warmup}, samples={n_samples}, seed={seed}")
+    log(f"blocks: grm={grm_prefix}, y={y_file}, corr_threshold={corr_threshold}, "
+        f"max_block_size={max_block_size}")
     A, y, iids = load_grm_status(grm_prefix, y_file)
     log(f"M = {cnt(len(y))}: {cnt(y.sum())} cases, {cnt(len(y) - y.sum())} controls")
-
     t0 = time.time()
-    blocks = build_blocks_from_grm(A, y, corr_threshold=corr_threshold, verbose=False)
+    blocks = build_blocks_from_grm(A, y, corr_threshold=corr_threshold,
+                                   max_block_size=max_block_size, verbose=False)
     log(f"blocks built in {time.time() - t0:.0f} s")
     summarize_blocks(blocks, log=log)
     for path in king:
         king_crosscheck(path, A, iids, blocks["labels"], log=log)
+    save_blocks(blocks, f"{out}_blocks.npz")
+    log(f"wrote {out}_blocks.npz")
+    log.save(f"{out}_blocks_summary.txt")
+    return blocks
 
+
+def _sampler_options() -> dict:
+    """sample_posterior keyword arguments that are sampler settings, with defaults and annotations."""
+    import inspect
+    from geneticinfo import sample_posterior
+    skip = {"L", "y", "blocks", "progress_bar", "corr_threshold"}
+    return {n: p for n, p in inspect.signature(sample_posterior).parameters.items()
+            if n not in skip and p.kind == p.KEYWORD_ONLY}
+
+
+def run_sampler(blocks_file: str, *, out: str = "samples", **settings) -> dict:
+    """
+    Run sample_posterior() on saved blocks.  settings: any sample_posterior
+    keyword argument (n_chains, n_warmup, n_samples, seed, mu_prior_scale,
+    mu_prior_df, p_prior_conc, slice_w, n_blas_threads, omit_singletons,
+    use_* options, ...).  Unspecified settings take sample_posterior defaults.
+
+    Writes <out>_samples.npz (draws of the global parameters, the settings
+    used and an SDC-thresholded block summary; aggregate) and
+    <out>_sample_log.txt.
+    """
+    import contextlib, io
+    from geneticinfo import load_blocks, sample_posterior, save_samples
+    opts = _sampler_options()
+    unknown = set(settings) - set(opts)
+    if unknown:
+        raise ValueError(f"unknown sampler settings: {sorted(unknown)}")
+    used = {n: settings.get(n, p.default) for n, p in opts.items()}
+    log = SDCLog()
+    log(f"sample: blocks={os.path.basename(blocks_file)}")
+    log("settings: " + ", ".join(f"{k}={v}" for k, v in used.items()))
+    blocks = load_blocks(blocks_file)
+    sbi = sdc_block_info(blocks["block_info"])
+    log(f"blocks: M={sbi['M']}, n_blocks={sbi['n_blocks']}, corr_threshold={sbi['corr_threshold']}")
     t0 = time.time()
-    result = sample_posterior(None, None, blocks=blocks, n_chains=n_chains,
-                              n_warmup=n_warmup, n_samples=n_samples, n_blas_threads=1,
-                              mu_prior_df=mu_prior_df, progress_bar=False, seed=seed)
+    with contextlib.redirect_stdout(io.StringIO()):   # library prints unthresholded counts
+        result = sample_posterior(None, None, blocks=blocks, progress_bar=False, **used)
     log(f"sampling wall time {time.time() - t0:.0f} s")
-    stats = summarize_and_plot(result, title=title or label, outfile=f"{out}_posterior.png")
-    plot_trace(result, outfile=f"{out}_trace.png", title=label)
-    plot_pairs(result, outfile=f"{out}_pairs.png", title=label)
+    save_samples(result, f"{out}_samples.npz", settings={"blocks_file": os.path.basename(blocks_file), **used},
+                 block_info=sbi)
+    log(f"wrote {out}_samples.npz")
+    log.save(f"{out}_sample_log.txt")
+    return result
+
+
+def summarize_samples(samples_file: str, *, out: str | None = None,
+                      title: str | None = None) -> dict:
+    """
+    Posterior summary and plots from a samples file written by run_sampler().
+    Writes <out>_summary.txt and <out>_{posterior,trace,pairs}.png.
+    """
+    import contextlib, io
+    import matplotlib
+    matplotlib.use("Agg")
+    from geneticinfo import load_samples, summarize_and_plot, plot_trace, plot_pairs
+    out = out or os.path.basename(samples_file).replace("_samples.npz", "")
+    label = os.path.basename(out)
+    result = load_samples(samples_file)
+    log = SDCLog()
+    log(f"summarize: {os.path.basename(samples_file)}")
+    st = result.get("settings", {})
+    if st:
+        log("settings: " + ", ".join(f"{k}={v}" for k, v in st.items()))
+    bi = result.get("block_info", {})
+    if bi:
+        log(f"blocks: M={bi.get('M')}, n_blocks={bi.get('n_blocks')}, "
+            f"corr_threshold={bi.get('corr_threshold')}; sizes: " +
+            ", ".join(f"{s}:{n}" for s, n in sorted(bi.get("sizes_summary", {}).items())))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        stats = summarize_and_plot(result, title=title or label, outfile=f"{out}_posterior.png")
+        plot_trace(result, outfile=f"{out}_trace.png", title=label)
+        plot_pairs(result, outfile=f"{out}_pairs.png", title=label)
     log("posterior summary for mu = Lambda (nats): " + ", ".join(
         f"{k} = {v:.4g}" if isinstance(v, (float, np.floating)) else f"{k} = {v}"
         for k, v in stats.items()))
@@ -253,9 +327,7 @@ def run_geninfo(grm_prefix: str, y_file: str, label: str, *,
     log(f"Lambda posterior mean {mu.mean():.3f}, median {np.median(mu):.3f}, "
         f"95% interval {np.quantile(mu, 0.025):.3f} - {np.quantile(mu, 0.975):.3f}; "
         f"exp(Lambda) (approx. lambda_S) median {np.exp(np.median(mu)):.2f}")
-    glob = {k: np.stack([c[k] for c in result["chain_dicts"]])
-            for k in ("mu", "p", "ll") if k in result["chain_dicts"][0]}
-    np.savez(f"{out}_mu.npz", **glob)
+    log(f"wrote {out}_summary.txt, {out}_posterior.png, {out}_trace.png, {out}_pairs.png")
     log.save(f"{out}_summary.txt")
     return stats
 
@@ -277,28 +349,47 @@ def main(argv=None) -> None:
     s.add_argument("--seed", type=int, default=20261213)
     s.add_argument("--out", default="cc")
 
-    r = sub.add_parser("run", help="blocks + posterior of Lambda")
-    r.add_argument("--grm", required=True, help="plink2 .rel.bin/.rel.id prefix")
-    r.add_argument("--y", required=True, help="IID y file")
-    r.add_argument("--label", required=True)
-    r.add_argument("--thr", type=float, default=0.03)
-    r.add_argument("--df", type=float, default=1.0)
-    r.add_argument("--chains", type=int, default=8)
-    r.add_argument("--warmup", type=int, default=2000)
-    r.add_argument("--samples", type=int, default=10000)
-    r.add_argument("--seed", type=int, default=20261213)
-    r.add_argument("--king", nargs="*", default=[])
-    r.add_argument("--out")
-    r.add_argument("--title")
+    b = sub.add_parser("blocks", help="blocks of relatives from a GRM")
+    b.add_argument("--grm", required=True, help="plink2 .rel.bin/.rel.id prefix")
+    b.add_argument("--y", required=True, help="IID y file")
+    b.add_argument("--thr", type=float, default=0.03, help="corr_threshold")
+    b.add_argument("--max-block-size", type=int)
+    b.add_argument("--king", nargs="*", default=[])
+    b.add_argument("--out", required=True)
 
-    a = ap.parse_args(argv)
-    if a.cmd == "select":
-        select_case_control(a.pheno, a.status_col, a.case, a.control, keep=tuple(a.keep),
-                            psam=a.psam, ratio=a.ratio, seed=a.seed, out=a.out)
+    m = sub.add_parser("sample", help="posterior sampling on saved blocks; every "
+                       "sample_posterior setting is an option")
+    m.add_argument("--blocks", required=True, help="<prefix>_blocks.npz")
+    m.add_argument("--out", required=True)
+    for name, p in _sampler_options().items():
+        flag = "--" + name.replace("_", "-")
+        ann = str(p.annotation)
+        if "bool" in ann:
+            m.add_argument(flag, action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS,
+                           help=f"default {p.default}")
+        else:
+            typ = int if "int" in ann and "float" not in ann else float
+            m.add_argument(flag, type=typ, default=argparse.SUPPRESS, help=f"default {p.default}")
+
+    z = sub.add_parser("summarize", help="posterior summary and plots")
+    z.add_argument("--samples", required=True, help="<prefix>_samples.npz")
+    z.add_argument("--out")
+    z.add_argument("--title")
+
+    a = vars(ap.parse_args(argv))
+    cmd = a.pop("cmd")
+    if cmd == "select":
+        select_case_control(a["pheno"], a["status_col"], a["case"], a["control"],
+                            keep=tuple(a["keep"]), psam=a["psam"], ratio=a["ratio"],
+                            seed=a["seed"], out=a["out"])
+    elif cmd == "blocks":
+        make_blocks(a["grm"], a["y"], corr_threshold=a["thr"], max_block_size=a["max_block_size"],
+                    king=tuple(a["king"]), out=a["out"])
+    elif cmd == "sample":
+        blocks_file, out = a.pop("blocks"), a.pop("out")
+        run_sampler(blocks_file, out=out, **a)
     else:
-        run_geninfo(a.grm, a.y, a.label, corr_threshold=a.thr, mu_prior_df=a.df,
-                    n_chains=a.chains, n_warmup=a.warmup, n_samples=a.samples,
-                    seed=a.seed, king=tuple(a.king), out=a.out, title=a.title)
+        summarize_samples(a["samples"], out=a["out"], title=a["title"])
 
 
 if __name__ == "__main__":

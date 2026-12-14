@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geneticinfo"
-version = "0.1.0"
+version = "0.2.0"
 description = "Genetic information for discrimination (Lambda) from a case-control GRM: PG-Gibbs sampler and TRE pipeline"
 readme = "README.md"
 license = { file = "LICENSE" }

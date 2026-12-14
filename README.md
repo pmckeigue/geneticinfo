@@ -18,27 +18,39 @@ All models share the structure: observed binary outcome y is Bernoulli with logi
 The PG-Gibbs sampler and the case-control pipeline install as a package (Python ≥ 3.10; tested with numpy 1.26.4 and 2.3.1):
 
 ```bash
-pip install "git+https://github.com/pmckeigue/geneticinfo@v0.1.0"      # or a built wheel
-pip install "geneticinfo[diagnostics] @ git+https://github.com/pmckeigue/geneticinfo@v0.1.0"   # + arviz, threadpoolctl
+pip install "git+https://github.com/pmckeigue/geneticinfo@v0.2.0"      # or a built wheel
+pip install "geneticinfo[diagnostics] @ git+https://github.com/pmckeigue/geneticinfo@v0.2.0"   # + arviz, threadpoolctl
 ```
 
 Required: `numpy`, `scipy`, `pandas`, `matplotlib`, `tqdm`, `polyagamma`. `arviz` and `threadpoolctl` are optional (ESS/R-hat fall back to a numpy implementation of the same estimators). `jax`/`numpyro` are needed only for the simulation and DiscreteHMCGibbs comparison scripts, which are not part of the installed package.
 
 ## `geninfo_pipeline` — case-control pipeline for trusted research environments
 
-Reusable steps with SDC-safe logging (counts < 10 shown as `<10`, no minima or maxima, no individual-level output except the keep/status files that stay inside the TRE), designed to be called from short job commands:
+Reusable steps with SDC-safe logging (counts < 10 shown as `<10`, no minima or maxima), designed to be called from short job commands. Block construction, posterior sampling and post-processing are separate steps, so several sampler settings can be run against the same blocks, and summaries can be redone without resampling:
 
 ```bash
-# all cases + ratio x n_cases random controls -> <out>_keep.tsv (#FID IID), <out>_y.tsv (IID y)
+# 1. all cases + ratio x n_cases random controls -> <out>_keep.tsv (#FID IID), <out>_y.tsv (IID y)
 python3 -m geninfo_pipeline select --pheno pheno.tsv --status-col t1d --case 2 --control 1 \
     --keep ancestry_eur.tsv --psam genotypes.psam --ratio 1 --seed 20261213 --out cc
-# GRM from the keep list (outside Python): plink2 ... --make-rel square bin --out cc
-# blocks of relatives, KING cross-check, posterior of Lambda, plots
-python3 -m geninfo_pipeline run --grm cc --y cc_y.tsv --label primary --thr 0.03 --df 1 \
-    --king cc.kin0 king_released.txt --out geninfo_primary
+# 2. GRM from the keep list (outside Python): plink2 ... --make-rel square bin --out cc
+# 3. blocks of relatives + KING cross-check -> cc_thr03_blocks.npz, cc_thr03_blocks_summary.txt
+python3 -m geninfo_pipeline blocks --grm cc --y cc_y.tsv --thr 0.03 \
+    --king cc.kin0 king_released.txt --out cc_thr03
+# 4. posterior sampling; every sample_posterior() setting is an option (see `sample --help`)
+python3 -m geninfo_pipeline sample --blocks cc_thr03_blocks.npz --out primary \
+    --n-chains 8 --n-warmup 2000 --n-samples 10000 --seed 20261213 --mu-prior-df 1
+# 5. summary and plots -> primary_summary.txt, primary_{posterior,trace,pairs}.png
+python3 -m geninfo_pipeline summarize --samples primary_samples.npz
 ```
 
-`run` writes `<out>_summary.txt` (aggregate log), `<out>_mu.npz` (posterior draws of the global parameters) and `<out>_{posterior,trace,pairs}.png`. The KING cross-check accepts plink2 `.kin0` (`IID1 IID2 … KINSHIP`) or KING (`ID1 ID2 … Kinship`) tables. The same steps are available as functions: `select_case_control()`, `run_geninfo()`.
+| File | Content | Disclosure |
+|---|---|---|
+| `<out>_keep.tsv`, `<out>_y.tsv` | sample IDs and status | individual-level: stays in the TRE |
+| `<out>_blocks.npz` | per-block Cholesky factors and outcomes (no IDs) | individual-level: stays in the TRE |
+| `<out>_samples.npz` | draws of μ, β₀, p, log-likelihood per chain; sampler settings; thresholded block summary | aggregate |
+| `*_summary.txt`, `*.png` | logs, posterior summary, plots | aggregate |
+
+The KING cross-check accepts plink2 `.kin0` (`IID1 IID2 … KINSHIP`) or KING (`ID1 ID2 … Kinship`) tables. The same steps are available as functions: `select_case_control()`, `make_blocks()`, `run_sampler()`, `summarize_samples()`; the file formats are handled by `geneticinfo.save_blocks/load_blocks` and `save_samples/load_samples`.
 
 ---
 
@@ -392,16 +404,16 @@ See `run_hmc_comparison.py` for the full script including data preparation and p
 
 | File | Description |
 |---|---|
-| `geneticinfo.py` | Public API: `build_blocks`, `build_blocks_from_grm`, `sample_posterior`, `summarize_and_plot`, `plot_trace`, `plot_pairs` |
+| `geneticinfo.py` | Public API: `build_blocks`, `build_blocks_from_grm`, `sample_posterior`, `summarize_and_plot`, `plot_trace`, `plot_pairs`, `save_blocks`/`load_blocks`, `save_samples`/`load_samples` |
 | `geneticinfo_functions.py` | NumPyro model definitions (`lr_discrete_blockdiag`), simulation (`simulate_casecontrol_related`) |
 | `pg_gibbs_clean.py` | `LRDiscreteBlockdiagPGGibbs` sampler; `LRBlockdiagPGConfig`; `MuCollapsedCache`; `build_mu_collapsed_cache`; `logpost_theta_mu_collapsed` |
 | `pg_gibbs_vectorized.py` | `GroupedBlocks` (block-by-size storage and mat-vec) |
 | `polyagamma_gibbs.py` | Lower-level utilities: `slice_sample_1d`, `infer_blocks_from_L`, `BlockStructure` |
 | `run_comparison.py` | Compare PG-Gibbs with and without ASIS on simulated data; save plots |
 | `grm_functions.py` | GRM helpers, incl. `read_plink2_rel_bin` |
-| `geninfo_pipeline.py` | Case-control pipeline with SDC-safe logging: `select_case_control`, `run_geninfo`; CLI `python3 -m geninfo_pipeline` |
+| `geninfo_pipeline.py` | Case-control pipeline with SDC-safe logging: `select_case_control`, `make_blocks`, `run_sampler`, `summarize_samples`; CLI `python3 -m geninfo_pipeline select / blocks / sample / summarize` |
 | `pyproject.toml` | Package definition (installs the six sampler/pipeline modules) |
-| `test_build_blocks_from_grm.py` | Checks `build_blocks_from_grm` against `build_blocks`, and the plink2 reader |
+| `test_build_blocks_from_grm.py` | Checks `build_blocks_from_grm` against `build_blocks`, save/load of blocks and samples, and the plink2 reader |
 | `run_hmc_comparison.py` | Head-to-head comparison of PG-Gibbs and DiscreteHMCGibbs with identical half-Cauchy(scale=1) prior |
 
 ## References
